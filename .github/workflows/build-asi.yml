@@ -13,11 +13,85 @@ jobs:
       - name: Check out your fork
         uses: actions/checkout@v7
 
-      - name: Apply the one-minute auto-scan patch
+      - name: Apply one-minute auto-scan change
         shell: pwsh
         run: |
-          git apply --check patches/auto-scan.patch
-          git apply patches/auto-scan.patch
+          $ErrorActionPreference = 'Stop'
+          $sourcePath = 'Pools/script.cpp'
+          if (-not (Test-Path -LiteralPath $sourcePath)) {
+            throw "Could not find $sourcePath. Make sure the workflow is running from the repository root."
+          }
+
+          $source = [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $sourcePath))
+
+          # Add the chrono header once, immediately after ctime.
+          if ($source -notmatch '(?m)^\s*#include\s+<chrono>\s*$') {
+            $ctimePattern = '(?m)^\s*#include\s+<ctime>\s*$'
+            if ([regex]::Matches($source, $ctimePattern).Count -ne 1) {
+              throw 'Could not find exactly one #include <ctime> line in Pools/script.cpp.'
+            }
+            $source = [regex]::Replace(
+              $source,
+              $ctimePattern,
+              [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $m.Value + [Environment]::NewLine + '#include <chrono>' },
+              1
+            )
+          }
+
+          # Match the original ScriptMain while tolerating differences in indentation,
+          # blank lines, and Windows/Linux line endings.
+          $mainPattern = '(?s)//\s*Main script loop\s+void\s+ScriptMain\s*\(\s*\)\s*\{\s*EnsureDirectoryExists\s*\(\s*achievementDir\s*\)\s*;\s*(?://[^\r\n]*)?\s*while\s*\(\s*true\s*\)\s*\{\s*if\s*\(\s*IsKeyDown\s*\(\s*VK_F5\s*\)\s*\)\s*\{\s*LogToFile\s*\(\s*"KEYPRESS DETECTED\."\s*\)\s*;\s*DisplayObjective\s*\(\s*"Checking Achievements\.\.\."\s*\)\s*;\s*MonitorAchievements\s*\(\s*\)\s*;\s*\}\s*scriptWait\s*\(\s*50\s*\)\s*;\s*(?://[^\r\n]*)?\s*\}\s*\}'
+          $mainMatches = [regex]::Matches($source, $mainPattern)
+          if ($mainMatches.Count -ne 1) {
+            throw "Expected to find the original ScriptMain exactly once, but found $($mainMatches.Count). The source may have changed; refusing to modify it blindly."
+          }
+
+          $replacement = @'
+          // Main script loop
+          void ScriptMain() {
+              EnsureDirectoryExists(achievementDir);
+
+              using Clock = std::chrono::steady_clock;
+              constexpr auto checkInterval = std::chrono::minutes(1);
+              auto nextAutomaticCheck = Clock::now();
+
+              // Track the F5 transition so holding the key does not trigger repeated scans.
+              bool f5WasDown = false;
+
+              while (true) {
+                  const bool f5IsDown = IsKeyDown(VK_F5);
+                  if (f5IsDown && !f5WasDown) {
+                      LogToFile("Manual achievement check requested.");
+                      DisplayObjective("Checking Achievements...");
+                      MonitorAchievements();
+                      nextAutomaticCheck = Clock::now() + checkInterval;
+                  }
+                  f5WasDown = f5IsDown;
+
+                  // Run the first check immediately, then once every minute.
+                  if (Clock::now() >= nextAutomaticCheck) {
+                      LogToFile("Automatic achievement check started.");
+                      DisplayObjective("Checking Achievements...");
+                      MonitorAchievements();
+                      nextAutomaticCheck = Clock::now() + checkInterval;
+                  }
+
+                  scriptWait(50);
+              }
+          }
+          '@
+
+          $source = [regex]::Replace($source, $mainPattern, $replacement, 1)
+          if ($source -notmatch '(?s)using Clock = std::chrono::steady_clock;.*f5WasDown') {
+            throw 'The automatic scan code was not inserted successfully.'
+          }
+
+          [System.IO.File]::WriteAllText(
+            (Resolve-Path -LiteralPath $sourcePath),
+            $source,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+          Write-Host 'Applied automatic one-minute scanning and F5 edge detection.'
 
       - name: Set up MSBuild
         uses: microsoft/setup-msbuild@v3
@@ -38,14 +112,13 @@ jobs:
           $mainHeader = Get-ChildItem -Path $sdkExtract -Filter 'main.h' -File -Recurse | Select-Object -First 1
           $importLibrary = Get-ChildItem -Path $sdkExtract -Filter 'ScriptHookRDR2.lib' -File -Recurse | Select-Object -First 1
           if (-not $mainHeader) {
-            throw 'The downloaded SDK did not contain inc/main.h. Check the official SDK download.'
+            throw 'The downloaded SDK did not contain main.h. Check the official SDK download.'
           }
           if (-not $importLibrary) {
             throw 'The downloaded SDK did not contain ScriptHookRDR2.lib. Check the official SDK download.'
           }
 
-          # Pools.vcxproj and common.hpp reference ..\..\inc and ..\..\lib
-          # from the repository's Pools folder, so stage the SDK beside the checkout.
+          # The project references ..\..\inc and ..\..\lib from the Pools folder.
           $sdkRoot = Split-Path -Parent $env:GITHUB_WORKSPACE
           $targetInc = Join-Path $sdkRoot 'inc'
           $targetLib = Join-Path $sdkRoot 'lib'
@@ -76,7 +149,7 @@ jobs:
             throw "MSBuild failed with exit code $LASTEXITCODE"
           }
           $asi = Join-Path $artifactDir 'TestScript.asi'
-          if (-not (Test-Path $asi)) {
+          if (-not (Test-Path -LiteralPath $asi)) {
             throw "Build did not produce the expected file: $asi"
           }
           Get-Item $asi | Format-List FullName, Length, LastWriteTime
