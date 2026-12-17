@@ -1,0 +1,90 @@
+name: Build RDR2 Achievements ASI (auto-scan)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Check out your fork
+        uses: actions/checkout@v7
+
+      - name: Apply the one-minute auto-scan patch
+        shell: pwsh
+        run: |
+          git apply --check patches/auto-scan.patch
+          git apply patches/auto-scan.patch
+
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v3
+
+      - name: Download and stage the official ScriptHookRDR2 SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdkZip = Join-Path $env:RUNNER_TEMP 'ScriptHookRDR2_SDK.zip'
+          $sdkExtract = Join-Path $env:RUNNER_TEMP 'ScriptHookRDR2_SDK'
+          $sdkUrl = 'https://www.dev-c.com/files/ScriptHookRDR2_SDK_1.0.1207.73.zip'
+
+          Invoke-WebRequest -Uri $sdkUrl -OutFile $sdkZip -Headers @{
+            Referer = 'https://www.dev-c.com/rdr2/scripthookrdr2/'
+          }
+          Expand-Archive -LiteralPath $sdkZip -DestinationPath $sdkExtract -Force
+
+          $mainHeader = Get-ChildItem -Path $sdkExtract -Filter 'main.h' -File -Recurse | Select-Object -First 1
+          $importLibrary = Get-ChildItem -Path $sdkExtract -Filter 'ScriptHookRDR2.lib' -File -Recurse | Select-Object -First 1
+          if (-not $mainHeader) {
+            throw 'The downloaded SDK did not contain inc/main.h. Check the official SDK download.'
+          }
+          if (-not $importLibrary) {
+            throw 'The downloaded SDK did not contain ScriptHookRDR2.lib. Check the official SDK download.'
+          }
+
+          # Pools.vcxproj and common.hpp reference ..\..\inc and ..\..\lib
+          # from the repository's Pools folder, so stage the SDK beside the checkout.
+          $sdkRoot = Split-Path -Parent $env:GITHUB_WORKSPACE
+          $targetInc = Join-Path $sdkRoot 'inc'
+          $targetLib = Join-Path $sdkRoot 'lib'
+          New-Item -ItemType Directory -Force -Path $targetInc, $targetLib | Out-Null
+          Copy-Item -Path (Join-Path $mainHeader.Directory.FullName '*') -Destination $targetInc -Recurse -Force
+          Copy-Item -LiteralPath $importLibrary.FullName -Destination (Join-Path $targetLib 'ScriptHookRDR2.lib') -Force
+
+          Write-Host "Staged SDK headers in: $targetInc"
+          Write-Host "Staged import library in: $targetLib"
+
+      - name: Build Release x64 ASI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $artifactDir = Join-Path $env:GITHUB_WORKSPACE 'artifacts'
+          New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null
+          $outDir = $artifactDir + '\'
+          $intDir = (Join-Path $env:GITHUB_WORKSPACE 'obj') + '\'
+
+          msbuild .\Pools.sln /m /t:Rebuild `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            "/p:OutDir=$outDir" `
+            "/p:IntDir=$intDir" `
+            /verbosity:minimal
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "MSBuild failed with exit code $LASTEXITCODE"
+          }
+          $asi = Join-Path $artifactDir 'TestScript.asi'
+          if (-not (Test-Path $asi)) {
+            throw "Build did not produce the expected file: $asi"
+          }
+          Get-Item $asi | Format-List FullName, Length, LastWriteTime
+
+      - name: Upload the compiled ASI
+        uses: actions/upload-artifact@v7
+        with:
+          name: rdr2-achievements-auto-scan-asi
+          path: artifacts/TestScript.asi
+          if-no-files-found: error
+          retention-days: 14
