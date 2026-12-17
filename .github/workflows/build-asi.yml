@@ -129,6 +129,31 @@ jobs:
           Write-Host "Staged SDK headers in: $targetInc"
           Write-Host "Staged import library in: $targetLib"
 
+      - name: Replace outdated SDK native declarations with alloc8or database header
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # The ScriptHook SDK's bundled natives.h does not expose several named
+          # RDR2 natives used by this project. Use a pinned header generated from
+          # alloc8or's RDR3/RDR2 native database instead.
+          $nativeHeaderUrl = 'https://gist.githubusercontent.com/gregsiregar88/e706baaf3d7f22df90a89e2ce866c60d/raw/2b74078e1435da3bb0f451e274c910fcb6be96a0/natives.h'
+          $downloadedHeader = Join-Path $env:RUNNER_TEMP 'alloc8or-natives.h'
+          $targetHeader = Join-Path (Split-Path -Parent $env:GITHUB_WORKSPACE) 'inc\natives.h'
+
+          Invoke-WebRequest -Uri $nativeHeaderUrl -OutFile $downloadedHeader
+          $headerText = [System.IO.File]::ReadAllText($downloadedHeader)
+          foreach ($requiredNative in @('namespace PED', 'GET_NUM_META_PED_OUTFITS', '_SET_RANDOM_OUTFIT_VARIATION')) {
+            if (-not $headerText.Contains($requiredNative)) {
+              throw "Downloaded native header is missing expected declaration marker: $requiredNative"
+            }
+          }
+          if ($headerText -notmatch 'alloc8or\.re/rdr3/nativedb') {
+            throw 'Downloaded file does not look like an alloc8or-generated RDR2 natives.h.'
+          }
+
+          Copy-Item -LiteralPath $downloadedHeader -Destination $targetHeader -Force
+          Write-Host "Installed alloc8or native declarations at: $targetHeader"
+
       - name: Build Release x64 ASI
         shell: pwsh
         run: |
