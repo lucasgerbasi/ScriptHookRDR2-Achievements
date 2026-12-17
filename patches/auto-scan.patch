@@ -1,0 +1,47 @@
+--- a/Pools/script.cpp
++++ b/Pools/script.cpp
+@@ -12,6 +12,7 @@
+ #include <fstream>
+ #include <ctime>
++#include <chrono>
+ #include <iomanip>
+ #include <sstream>
+ #include <filesystem> // For std::filesystem::path (C++17 or later)
+ #include <set>
+@@ -220,13 +221,34 @@
+ // Main script loop
+ void ScriptMain() {
+     EnsureDirectoryExists(achievementDir); // Ensure the directory exists
+ 
++    using Clock = std::chrono::steady_clock;
++    constexpr auto checkInterval = std::chrono::minutes(1);
++
++    // Run the first automatic check immediately.
++    auto nextAutomaticCheck = Clock::now();
++
+     while (true) {
+-        if (IsKeyDown(VK_F5)) {
+-            LogToFile("KEYPRESS DETECTED.");
++        // F5 triggers one manual check when the key is released.
++        if (IsKeyJustUp(VK_F5)) {
++            LogToFile("Manual achievement check requested.");
+             DisplayObjective("Checking Achievements...");
+             MonitorAchievements();
++
++            // Start the one-minute interval after the manual scan finishes.
++            nextAutomaticCheck = Clock::now() + checkInterval;
+         }
++
++        // Automatically check achievements once per minute.
++        if (Clock::now() >= nextAutomaticCheck) {
++            LogToFile("Automatic achievement check started.");
++            DisplayObjective("Checking Achievements...");
++            MonitorAchievements();
++
++            // Avoid overlapping scans and keep at least one minute between them.
++            nextAutomaticCheck = Clock::now() + checkInterval;
++        }
++
+         scriptWait(50); // Reduce wait time for better responsiveness
+     }
+ }
