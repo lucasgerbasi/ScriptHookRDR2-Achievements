@@ -129,7 +129,7 @@ jobs:
           Write-Host "Staged SDK headers in: $targetInc"
           Write-Host "Staged import library in: $targetLib"
 
-      - name: Add the AnimScene handle type required by the generated native header
+      - name: Ensure all alloc8or native handle aliases exist in types.h
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -139,38 +139,73 @@ jobs:
           }
 
           $typesText = [System.IO.File]::ReadAllText($typesPath)
-          # The alloc8or-generated natives.h declares animation-scene natives using
-          # AnimScene. Some SDK revisions omit that handle alias. Add only this
-          # missing alias and leave the SDK's Vector3 implementation untouched.
-          $declarationPattern = '(?m)^\s*(?:using\s+AnimScene\s*=|typedef\s+[^;]+\s+AnimScene\s*;|(?:class|struct|enum(?:\s+class)?)\s+AnimScene\b)'
-          if (-not [regex]::IsMatch($typesText, $declarationPattern)) {
-            $scrHandlePattern = '(?m)^\s*(?:using\s+ScrHandle\s*=\s*int\s*;|typedef\s+int\s+ScrHandle\s*;)'
-            $scrHandleMatch = [regex]::Match($typesText, $scrHandlePattern)
-            if ($scrHandleMatch.Success) {
-              $insertAt = $scrHandleMatch.Index + $scrHandleMatch.Length
-              $typesText = $typesText.Insert($insertAt, [Environment]::NewLine + 'using AnimScene = int;')
-            }
-            else {
-              $alignMatch = [regex]::Match($typesText, '(?m)^\s*#define\s+ALIGN8\b')
-              if ($alignMatch.Success) {
-                $typesText = $typesText.Insert($alignMatch.Index, 'using AnimScene = int;' + [Environment]::NewLine + [Environment]::NewLine)
-              }
-              else {
-                $pragmaMatch = [regex]::Match($typesText, '(?m)^\s*#pragma\s+once\s*$')
-                if (-not $pragmaMatch.Success) {
-                  throw 'Could not find a safe insertion point in SDK types.h for the AnimScene alias.'
-                }
-                $insertAt = $pragmaMatch.Index + $pragmaMatch.Length
-                $typesText = $typesText.Insert($insertAt, [Environment]::NewLine + [Environment]::NewLine + 'using AnimScene = int;')
-              }
+
+          # The alloc8or-generated natives.h uses these global handle aliases.
+          # ScriptHook SDK revisions differ, so add only declarations that are
+          # genuinely absent. Keep the SDK's Vector3 and other structs intact.
+          $requiredAliases = @(
+            @{ Name = 'Any';      Declaration = 'using Any = uint64_t;' },
+            @{ Name = 'Void';     Declaration = 'using Void = uint64_t;' },
+            @{ Name = 'AnimScene';Declaration = 'using AnimScene = int;' },
+            @{ Name = 'Blip';     Declaration = 'using Blip = int;' },
+            @{ Name = 'Cam';      Declaration = 'using Cam = int;' },
+            @{ Name = 'Entity';   Declaration = 'using Entity = ScrHandle;' },
+            @{ Name = 'FireId';   Declaration = 'using FireId = int;' },
+            @{ Name = 'Hash';     Declaration = 'using Hash = unsigned int;' },
+            @{ Name = 'Interior'; Declaration = 'using Interior = int;' },
+            @{ Name = 'ItemSet';  Declaration = 'using ItemSet = ScrHandle;' },
+            @{ Name = 'Object';   Declaration = 'using Object = ScrHandle;' },
+            @{ Name = 'Ped';      Declaration = 'using Ped = ScrHandle;' },
+            @{ Name = 'PersChar'; Declaration = 'using PersChar = ScrHandle;' },
+            @{ Name = 'Pickup';   Declaration = 'using Pickup = int;' },
+            @{ Name = 'Player';   Declaration = 'using Player = unsigned int;' },
+            @{ Name = 'PopZone';  Declaration = 'using PopZone = int;' },
+            @{ Name = 'Prompt';   Declaration = 'using Prompt = int;' },
+            @{ Name = 'PropSet';  Declaration = 'using PropSet = int;' },
+            @{ Name = 'Vehicle';  Declaration = 'using Vehicle = ScrHandle;' },
+            @{ Name = 'Volume';   Declaration = 'using Volume = ScrHandle;' }
+          )
+
+          # ScrHandle is the base type for several aliases and must be provided
+          # by the ScriptHook SDK itself.
+          $scrHandlePattern = '(?m)^\s*(?:using\s+ScrHandle\s*=\s*int\s*;|typedef\s+int\s+ScrHandle\s*;)'
+          if (-not [regex]::IsMatch($typesText, $scrHandlePattern)) {
+            throw 'The downloaded ScriptHook SDK types.h does not declare ScrHandle; refusing to guess its ABI.'
+          }
+
+          $missingDeclarations = @()
+          foreach ($alias in $requiredAliases) {
+            $escapedName = [regex]::Escape($alias.Name)
+            $aliasPattern = "(?m)^\s*(?:using\s+$escapedName\s*=|typedef\s+[^;\r\n]*\b$escapedName\s*;)"
+            if (-not [regex]::IsMatch($typesText, $aliasPattern)) {
+              $missingDeclarations += $alias.Declaration
             }
           }
 
-          if (-not [regex]::IsMatch($typesText, $declarationPattern)) {
-            throw 'Failed to add the AnimScene type declaration to SDK types.h.'
+          if ($missingDeclarations.Count -gt 0) {
+            $scrHandleMatch = [regex]::Match($typesText, $scrHandlePattern)
+            $insertAt = $scrHandleMatch.Index + $scrHandleMatch.Length
+            $insertText = [Environment]::NewLine + ($missingDeclarations -join [Environment]::NewLine)
+            $typesText = $typesText.Insert($insertAt, $insertText)
           }
+
+          # Verify every alias needed by the community native database exists.
+          foreach ($alias in $requiredAliases) {
+            $escapedName = [regex]::Escape($alias.Name)
+            $aliasPattern = "(?m)^\s*(?:using\s+$escapedName\s*=|typedef\s+[^;\r\n]*\b$escapedName\s*;)"
+            if (-not [regex]::IsMatch($typesText, $aliasPattern)) {
+              throw "Required native handle alias '$($alias.Name)' is still missing from types.h."
+            }
+          }
+
           [System.IO.File]::WriteAllText($typesPath, $typesText, [System.Text.UTF8Encoding]::new($false))
-          Write-Host 'Verified AnimScene is declared in SDK types.h; retained the original SDK Vector3 type.'
+          if ($missingDeclarations.Count -gt 0) {
+            Write-Host ('Added missing native handle aliases: ' + ($missingDeclarations -join ', '))
+          }
+          else {
+            Write-Host 'All native handle aliases were already present.'
+          }
+          Write-Host 'Preserved the official SDK Vector3 and supporting type definitions.'
 
       - name: Replace outdated SDK native declarations with alloc8or database header
         shell: pwsh
