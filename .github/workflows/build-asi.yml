@@ -2,6 +2,11 @@ name: Build RDR2 Achievements ASI (auto-scan)
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-asi.yml'
+      - 'Pools/script.cpp'
+      - 'Pools/Pools.vcxproj'
 
 permissions:
   contents: read
@@ -10,93 +15,13 @@ jobs:
   build:
     runs-on: windows-2022
     steps:
-      - name: Check out your fork
+      - name: Check out repository
         uses: actions/checkout@v7
-
-      - name: Apply one-minute auto-scan change
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $sourcePath = 'Pools/script.cpp'
-          if (-not (Test-Path -LiteralPath $sourcePath)) {
-            throw "Could not find $sourcePath. Make sure the workflow is running from the repository root."
-          }
-
-          $source = [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $sourcePath))
-
-          # Add the chrono header once, immediately after ctime.
-          if ($source -notmatch '(?m)^\s*#include\s+<chrono>\s*$') {
-            $ctimePattern = '(?m)^\s*#include\s+<ctime>\s*$'
-            if ([regex]::Matches($source, $ctimePattern).Count -ne 1) {
-              throw 'Could not find exactly one #include <ctime> line in Pools/script.cpp.'
-            }
-            $source = [regex]::Replace(
-              $source,
-              $ctimePattern,
-              [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $m.Value + [Environment]::NewLine + '#include <chrono>' },
-              1
-            )
-          }
-
-          # Match the original ScriptMain while tolerating differences in indentation,
-          # blank lines, and Windows/Linux line endings.
-          $mainPattern = '(?s)//\s*Main script loop\s+void\s+ScriptMain\s*\(\s*\)\s*\{\s*EnsureDirectoryExists\s*\(\s*achievementDir\s*\)\s*;\s*(?://[^\r\n]*)?\s*while\s*\(\s*true\s*\)\s*\{\s*if\s*\(\s*IsKeyDown\s*\(\s*VK_F5\s*\)\s*\)\s*\{\s*LogToFile\s*\(\s*"KEYPRESS DETECTED\."\s*\)\s*;\s*DisplayObjective\s*\(\s*"Checking Achievements\.\.\."\s*\)\s*;\s*MonitorAchievements\s*\(\s*\)\s*;\s*\}\s*scriptWait\s*\(\s*50\s*\)\s*;\s*(?://[^\r\n]*)?\s*\}\s*\}'
-          $mainMatches = [regex]::Matches($source, $mainPattern)
-          if ($mainMatches.Count -ne 1) {
-            throw "Expected to find the original ScriptMain exactly once, but found $($mainMatches.Count). The source may have changed; refusing to modify it blindly."
-          }
-
-          $replacement = @'
-          // Main script loop
-          void ScriptMain() {
-              EnsureDirectoryExists(achievementDir);
-
-              using Clock = std::chrono::steady_clock;
-              constexpr auto checkInterval = std::chrono::minutes(1);
-              auto nextAutomaticCheck = Clock::now();
-
-              // Track the F5 transition so holding the key does not trigger repeated scans.
-              bool f5WasDown = false;
-
-              while (true) {
-                  const bool f5IsDown = IsKeyDown(VK_F5);
-                  if (f5IsDown && !f5WasDown) {
-                      LogToFile("Manual achievement check requested.");
-                      DisplayObjective("Checking Achievements...");
-                      MonitorAchievements();
-                      nextAutomaticCheck = Clock::now() + checkInterval;
-                  }
-                  f5WasDown = f5IsDown;
-
-                  // Run the first check immediately, then once every minute.
-                  if (Clock::now() >= nextAutomaticCheck) {
-                      LogToFile("Automatic achievement check started.");
-                      DisplayObjective("Checking Achievements...");
-                      MonitorAchievements();
-                      nextAutomaticCheck = Clock::now() + checkInterval;
-                  }
-
-                  scriptWait(50);
-              }
-          }
-          '@
-
-          $source = [regex]::Replace($source, $mainPattern, $replacement, 1)
-          if ($source -notmatch '(?s)using Clock = std::chrono::steady_clock;.*f5WasDown') {
-            throw 'The automatic scan code was not inserted successfully.'
-          }
-
-          [System.IO.File]::WriteAllText(
-            (Resolve-Path -LiteralPath $sourcePath),
-            $source,
-            [System.Text.UTF8Encoding]::new($false)
-          )
-          Write-Host 'Applied automatic one-minute scanning and F5 edge detection.'
 
       - name: Set up MSBuild
         uses: microsoft/setup-msbuild@v3
 
-      - name: Download and stage the official ScriptHookRDR2 SDK
+      - name: Download official ScriptHookRDR2 SDK
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -111,224 +36,69 @@ jobs:
 
           $mainHeader = Get-ChildItem -Path $sdkExtract -Filter 'main.h' -File -Recurse | Select-Object -First 1
           $importLibrary = Get-ChildItem -Path $sdkExtract -Filter 'ScriptHookRDR2.lib' -File -Recurse | Select-Object -First 1
-          if (-not $mainHeader) {
-            throw 'The downloaded SDK did not contain main.h. Check the official SDK download.'
-          }
-          if (-not $importLibrary) {
-            throw 'The downloaded SDK did not contain ScriptHookRDR2.lib. Check the official SDK download.'
-          }
+          if (-not $mainHeader) { throw 'Official SDK main.h was not found.' }
+          if (-not $importLibrary) { throw 'Official SDK ScriptHookRDR2.lib was not found.' }
 
-          # The project references ..\..\inc and ..\..\lib from the Pools folder.
+          # Pools.vcxproj resolves ..\..\inc and ..\..\lib from the Pools directory.
           $sdkRoot = Split-Path -Parent $env:GITHUB_WORKSPACE
           $targetInc = Join-Path $sdkRoot 'inc'
           $targetLib = Join-Path $sdkRoot 'lib'
           New-Item -ItemType Directory -Force -Path $targetInc, $targetLib | Out-Null
-          Copy-Item -Path (Join-Path $mainHeader.Directory.FullName '*') -Destination $targetInc -Recurse -Force
+
+          Copy-Item -LiteralPath $mainHeader.FullName -Destination (Join-Path $targetInc 'main.h') -Force
           Copy-Item -LiteralPath $importLibrary.FullName -Destination (Join-Path $targetLib 'ScriptHookRDR2.lib') -Force
 
-          Write-Host "Staged SDK headers in: $targetInc"
-          Write-Host "Staged import library in: $targetLib"
-
-      - name: Ensure all alloc8or native handle aliases exist in types.h
+      - name: Stage a matching RDR2 native/type header set
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $typesPath = Join-Path (Split-Path -Parent $env:GITHUB_WORKSPACE) 'inc\types.h'
-          if (-not (Test-Path -LiteralPath $typesPath)) {
-            throw "ScriptHook SDK types.h was not staged at $typesPath"
+          $sdkRoot = Split-Path -Parent $env:GITHUB_WORKSPACE
+          $targetInc = Join-Path $sdkRoot 'inc'
+          $baseUrl = 'https://raw.githubusercontent.com/Ked29/rdr2-scripting-environment/1a680bace7706e6644be3dbbca2f5017742b797f/rdr2%20scripting%20environment/inc'
+          $communityFiles = @('natives.h', 'types.h', 'enums.h', 'nativeCaller.h')
+
+          foreach ($file in $communityFiles) {
+            $destination = Join-Path $targetInc $file
+            $url = "$baseUrl/$file"
+            Invoke-WebRequest -Uri $url -OutFile $destination
+            if (-not (Test-Path -LiteralPath $destination) -or (Get-Item $destination).Length -lt 100) {
+              throw "Failed to download a valid $file from the pinned RDR2 SDK header set."
+            }
           }
 
+          # CHAL_ACHIEVEMENT_IS_COMPLETE was added after this generated native
+          # database revision. Add its known native wrapper to the STATS namespace.
+          $nativePath = Join-Path $targetInc 'natives.h'
+          $nativeText = [System.IO.File]::ReadAllText($nativePath)
+          if (-not $nativeText.Contains('CHAL_ACHIEVEMENT_IS_COMPLETE')) {
+            $statsNamespace = [regex]::Match($nativeText, '(?m)^\s*namespace\s+STATS\s*\{')
+            if (-not $statsNamespace.Success) {
+              throw 'Could not find the STATS namespace in the generated natives.h.'
+            }
+            $insertAt = $statsNamespace.Index + $statsNamespace.Length
+            $wrapper = [Environment]::NewLine +
+              '    NATIVE_DECL BOOL CHAL_ACHIEVEMENT_IS_COMPLETE(Hash p0, Hash p1) { return invoke<BOOL>(0x77B97A827739D434, p0, p1); }' +
+              [Environment]::NewLine
+            $nativeText = $nativeText.Insert($insertAt, $wrapper)
+            [System.IO.File]::WriteAllText($nativePath, $nativeText, [System.Text.UTF8Encoding]::new($false))
+          }
+
+          # Validate the exact types used by this repository's existing source.
+          $typesPath = Join-Path $targetInc 'types.h'
           $typesText = [System.IO.File]::ReadAllText($typesPath)
-
-          # The alloc8or-generated natives.h uses these global handle aliases.
-          # ScriptHook SDK revisions differ, so add only declarations that are
-          # genuinely absent. Keep the SDK's Vector3 and other structs intact.
-          $requiredAliases = @(
-            @{ Name = 'Any';      Declaration = 'using Any = uint64_t;' },
-            @{ Name = 'Void';     Declaration = 'using Void = uint64_t;' },
-            @{ Name = 'AnimScene';Declaration = 'using AnimScene = int;' },
-            @{ Name = 'Blip';     Declaration = 'using Blip = int;' },
-            @{ Name = 'Cam';      Declaration = 'using Cam = int;' },
-            @{ Name = 'Entity';   Declaration = 'using Entity = ScrHandle;' },
-            @{ Name = 'FireId';   Declaration = 'using FireId = int;' },
-            @{ Name = 'Hash';     Declaration = 'using Hash = unsigned int;' },
-            @{ Name = 'Interior'; Declaration = 'using Interior = int;' },
-            @{ Name = 'ItemSet';  Declaration = 'using ItemSet = ScrHandle;' },
-            @{ Name = 'Object';   Declaration = 'using Object = ScrHandle;' },
-            @{ Name = 'Ped';      Declaration = 'using Ped = ScrHandle;' },
-            @{ Name = 'PersChar'; Declaration = 'using PersChar = ScrHandle;' },
-            @{ Name = 'Pickup';   Declaration = 'using Pickup = int;' },
-            @{ Name = 'Player';   Declaration = 'using Player = unsigned int;' },
-            @{ Name = 'PopZone';  Declaration = 'using PopZone = int;' },
-            @{ Name = 'Prompt';   Declaration = 'using Prompt = int;' },
-            @{ Name = 'PropSet';  Declaration = 'using PropSet = int;' },
-            @{ Name = 'Vehicle';  Declaration = 'using Vehicle = ScrHandle;' },
-            @{ Name = 'Volume';   Declaration = 'using Volume = ScrHandle;' }
-          )
-
-          # ScrHandle is the base type for several aliases and must be provided
-          # by the ScriptHook SDK itself.
-          $scrHandlePattern = '(?m)^\s*(?:using\s+ScrHandle\s*=\s*int\s*;|typedef\s+int\s+ScrHandle\s*;)'
-          if (-not [regex]::IsMatch($typesText, $scrHandlePattern)) {
-            throw 'The downloaded ScriptHook SDK types.h does not declare ScrHandle; refusing to guess its ABI.'
-          }
-
-          $missingDeclarations = @()
-          foreach ($alias in $requiredAliases) {
-            $escapedName = [regex]::Escape($alias.Name)
-            $aliasPattern = "(?m)^\s*(?:using\s+$escapedName\s*=|typedef\s+[^;\r\n]*\b$escapedName\s*;)"
-            if (-not [regex]::IsMatch($typesText, $aliasPattern)) {
-              $missingDeclarations += $alias.Declaration
+          foreach ($typeName in @('AnimScene', 'Prompt', 'sGuid', 'sSlotInfo', 'sItemInfo', 'FeedData', 'FeedInfo', 'SampleToastRightStruct1', 'SampleToastRightStruct2', 'Vector3')) {
+            if ($typesText -notmatch ('\b' + [regex]::Escape($typeName) + '\b')) {
+              throw "The matching types.h is missing required type $typeName."
             }
           }
 
-          if ($missingDeclarations.Count -gt 0) {
-            $scrHandleMatch = [regex]::Match($typesText, $scrHandlePattern)
-            $insertAt = $scrHandleMatch.Index + $scrHandleMatch.Length
-            $insertText = [Environment]::NewLine + ($missingDeclarations -join [Environment]::NewLine)
-            $typesText = $typesText.Insert($insertAt, $insertText)
-          }
-
-          # Verify every alias needed by the community native database exists.
-          foreach ($alias in $requiredAliases) {
-            $escapedName = [regex]::Escape($alias.Name)
-            $aliasPattern = "(?m)^\s*(?:using\s+$escapedName\s*=|typedef\s+[^;\r\n]*\b$escapedName\s*;)"
-            if (-not [regex]::IsMatch($typesText, $aliasPattern)) {
-              throw "Required native handle alias '$($alias.Name)' is still missing from types.h."
+          $nativeText = [System.IO.File]::ReadAllText($nativePath)
+          foreach ($nativeName in @('GET_NUM_META_PED_OUTFITS', '_SET_RANDOM_OUTFIT_VARIATION', 'CHAL_ACHIEVEMENT_IS_COMPLETE')) {
+            if (-not $nativeText.Contains($nativeName)) {
+              throw "The staged natives.h is missing required native $nativeName."
             }
           }
-
-          [System.IO.File]::WriteAllText($typesPath, $typesText, [System.Text.UTF8Encoding]::new($false))
-          if ($missingDeclarations.Count -gt 0) {
-            Write-Host ('Added missing native handle aliases: ' + ($missingDeclarations -join ', '))
-          }
-          else {
-            Write-Host 'All native handle aliases were already present.'
-          }
-          Write-Host 'Preserved the official SDK Vector3 and supporting type definitions.'
-
-      - name: Add missing project inventory structures to types.h
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $typesPath = Join-Path (Split-Path -Parent $env:GITHUB_WORKSPACE) 'inc\types.h'
-          if (-not (Test-Path -LiteralPath $typesPath)) {
-            throw "Could not find SDK types.h at $typesPath"
-          }
-
-          $typesText = [System.IO.File]::ReadAllText($typesPath)
-
-          # These are project-specific RDR2 inventory layouts used by Pools/global.cpp.
-          # Add only missing structures and keep the SDK's existing definitions intact.
-          $structureDefinitions = @(
-            @{
-              Name = 'sGuid'
-              Text = @'
-          struct sGuid
-          {
-              alignas(8) int data1;
-              alignas(8) int data2;
-              alignas(8) int data3;
-              alignas(8) int data4;
-          };
-          '@
-            },
-            @{
-              Name = 'sSlotInfo'
-              Text = @'
-          struct sSlotInfo
-          {
-              alignas(8) sGuid guid;
-              alignas(8) int f_1;
-              alignas(8) int f_2;
-              alignas(8) int f_3;
-              alignas(8) int slotId;
-          };
-          '@
-            },
-            @{
-              Name = 'sItemInfo'
-              Text = @'
-          struct sItemInfo
-          {
-              alignas(8) int f_0;
-              alignas(8) int f_1;
-              alignas(8) int f_2;
-              alignas(8) int f_3;
-              alignas(8) int f_4;
-              alignas(8) int f_5;
-              alignas(8) int f_6;
-          };
-          '@
-            }
-          )
-
-          $missingDefinitions = @()
-          foreach ($definition in $structureDefinitions) {
-            $pattern = '(?m)^\s*struct\s+' + [regex]::Escape($definition.Name) + '\b'
-            if (-not [regex]::IsMatch($typesText, $pattern)) {
-              $missingDefinitions += $definition.Text.Trim()
-            }
-          }
-
-          if ($missingDefinitions.Count -gt 0) {
-            $includeMatches = [regex]::Matches($typesText, '(?m)^[ \t]*#include[^\r\n]*')
-            if ($includeMatches.Count -gt 0) {
-              $lastInclude = $includeMatches[$includeMatches.Count - 1]
-              $insertAt = $lastInclude.Index + $lastInclude.Length
-            }
-            else {
-              $pragmaMatch = [regex]::Match($typesText, '(?m)^[ \t]*#pragma\s+once[^\r\n]*')
-              if (-not $pragmaMatch.Success) {
-                throw 'Cannot safely locate an insertion point in types.h.'
-              }
-              $insertAt = $pragmaMatch.Index + $pragmaMatch.Length
-            }
-
-            $insertText = [Environment]::NewLine + [Environment]::NewLine + ($missingDefinitions -join ([Environment]::NewLine + [Environment]::NewLine)) + [Environment]::NewLine + [Environment]::NewLine
-            $typesText = $typesText.Insert($insertAt, $insertText)
-          }
-
-          # Confirm all three complete struct declarations are present before compiling.
-          foreach ($name in @('sGuid', 'sSlotInfo', 'sItemInfo')) {
-            $pattern = '(?m)^\s*struct\s+' + [regex]::Escape($name) + '\b'
-            if (-not [regex]::IsMatch($typesText, $pattern)) {
-              throw "Required inventory structure '$name' was not added to types.h."
-            }
-          }
-
-          [System.IO.File]::WriteAllText($typesPath, $typesText, [System.Text.UTF8Encoding]::new($false))
-          if ($missingDefinitions.Count -gt 0) {
-            Write-Host ('Added missing inventory structures: ' + (($missingDefinitions | ForEach-Object { ($_ -split '\s+')[1] }) -join ', '))
-          }
-          else {
-            Write-Host 'All project inventory structures already exist in types.h.'
-          }
-
-      - name: Replace outdated SDK native declarations with alloc8or database header
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # The ScriptHook SDK's bundled natives.h does not expose several named
-          # RDR2 natives used by this project. Use a pinned header generated from
-          # alloc8or's RDR3/RDR2 native database instead.
-          $nativeHeaderUrl = 'https://gist.githubusercontent.com/gregsiregar88/e706baaf3d7f22df90a89e2ce866c60d/raw/2b74078e1435da3bb0f451e274c910fcb6be96a0/natives.h'
-          $downloadedHeader = Join-Path $env:RUNNER_TEMP 'alloc8or-natives.h'
-          $targetHeader = Join-Path (Split-Path -Parent $env:GITHUB_WORKSPACE) 'inc\natives.h'
-
-          Invoke-WebRequest -Uri $nativeHeaderUrl -OutFile $downloadedHeader
-          $headerText = [System.IO.File]::ReadAllText($downloadedHeader)
-          foreach ($requiredNative in @('namespace PED', 'GET_NUM_META_PED_OUTFITS', '_SET_RANDOM_OUTFIT_VARIATION')) {
-            if (-not $headerText.Contains($requiredNative)) {
-              throw "Downloaded native header is missing expected declaration marker: $requiredNative"
-            }
-          }
-          if ($headerText -notmatch 'alloc8or\.re/rdr3/nativedb') {
-            throw 'Downloaded file does not look like an alloc8or-generated RDR2 natives.h.'
-          }
-
-          Copy-Item -LiteralPath $downloadedHeader -Destination $targetHeader -Force
-          Write-Host "Installed alloc8or native declarations at: $targetHeader"
+          Write-Host 'Staged matching RDR2 native, type, enum, and native-caller headers.'
 
       - name: Build Release x64 ASI
         shell: pwsh
@@ -349,13 +119,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "MSBuild failed with exit code $LASTEXITCODE"
           }
+
           $asi = Join-Path $artifactDir 'TestScript.asi'
           if (-not (Test-Path -LiteralPath $asi)) {
-            throw "Build did not produce the expected file: $asi"
+            throw "Build succeeded but TestScript.asi was not found at $asi"
           }
           Get-Item $asi | Format-List FullName, Length, LastWriteTime
 
-      - name: Upload the compiled ASI
+      - name: Upload TestScript.asi
         uses: actions/upload-artifact@v7
         with:
           name: rdr2-achievements-auto-scan-asi
