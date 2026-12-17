@@ -18,6 +18,7 @@
 #include <set>
 #include <unordered_map>
 #include "json.hpp"
+#include <chrono>
 
 // Struct to hold achievement data
 struct AchievementData {
@@ -237,9 +238,14 @@ void MonitorAchievements() {
 void ScriptMain() {
     EnsureDirectoryExists(achievementDir); // Ensure the directory exists
 
+    using Clock = std::chrono::steady_clock;
+    auto nextCheck = Clock::now(); // Run the first check immediately.
+
     while (true) {
-        if (IsKeyDown(VK_F5)) {
-            LogToFile("KEYPRESS DETECTED.");
+        if (Clock::now() >= nextCheck) {
+            // Schedule the next check one minute from this scan's start.
+            nextCheck = Clock::now() + std::chrono::minutes(1);
+            LogToFile("Automatic achievement check started.");
             DisplayObjective("Checking Achievements...");
             MonitorAchievements();
         }
