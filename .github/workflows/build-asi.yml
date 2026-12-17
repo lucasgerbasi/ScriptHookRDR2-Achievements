@@ -207,6 +207,104 @@ jobs:
           }
           Write-Host 'Preserved the official SDK Vector3 and supporting type definitions.'
 
+      - name: Add missing project inventory structures to types.h
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $typesPath = Join-Path (Split-Path -Parent $env:GITHUB_WORKSPACE) 'inc\types.h'
+          if (-not (Test-Path -LiteralPath $typesPath)) {
+            throw "Could not find SDK types.h at $typesPath"
+          }
+
+          $typesText = [System.IO.File]::ReadAllText($typesPath)
+
+          # These are project-specific RDR2 inventory layouts used by Pools/global.cpp.
+          # Add only missing structures and keep the SDK's existing definitions intact.
+          $structureDefinitions = @(
+            @{
+              Name = 'sGuid'
+              Text = @'
+          struct sGuid
+          {
+              alignas(8) int data1;
+              alignas(8) int data2;
+              alignas(8) int data3;
+              alignas(8) int data4;
+          };
+          '@
+            },
+            @{
+              Name = 'sSlotInfo'
+              Text = @'
+          struct sSlotInfo
+          {
+              alignas(8) sGuid guid;
+              alignas(8) int f_1;
+              alignas(8) int f_2;
+              alignas(8) int f_3;
+              alignas(8) int slotId;
+          };
+          '@
+            },
+            @{
+              Name = 'sItemInfo'
+              Text = @'
+          struct sItemInfo
+          {
+              alignas(8) int f_0;
+              alignas(8) int f_1;
+              alignas(8) int f_2;
+              alignas(8) int f_3;
+              alignas(8) int f_4;
+              alignas(8) int f_5;
+              alignas(8) int f_6;
+          };
+          '@
+            }
+          )
+
+          $missingDefinitions = @()
+          foreach ($definition in $structureDefinitions) {
+            $pattern = '(?m)^\s*struct\s+' + [regex]::Escape($definition.Name) + '\b'
+            if (-not [regex]::IsMatch($typesText, $pattern)) {
+              $missingDefinitions += $definition.Text.Trim()
+            }
+          }
+
+          if ($missingDefinitions.Count -gt 0) {
+            $includeMatches = [regex]::Matches($typesText, '(?m)^[ \t]*#include[^\r\n]*')
+            if ($includeMatches.Count -gt 0) {
+              $lastInclude = $includeMatches[$includeMatches.Count - 1]
+              $insertAt = $lastInclude.Index + $lastInclude.Length
+            }
+            else {
+              $pragmaMatch = [regex]::Match($typesText, '(?m)^[ \t]*#pragma\s+once[^\r\n]*')
+              if (-not $pragmaMatch.Success) {
+                throw 'Cannot safely locate an insertion point in types.h.'
+              }
+              $insertAt = $pragmaMatch.Index + $pragmaMatch.Length
+            }
+
+            $insertText = [Environment]::NewLine + [Environment]::NewLine + ($missingDefinitions -join ([Environment]::NewLine + [Environment]::NewLine)) + [Environment]::NewLine + [Environment]::NewLine
+            $typesText = $typesText.Insert($insertAt, $insertText)
+          }
+
+          # Confirm all three complete struct declarations are present before compiling.
+          foreach ($name in @('sGuid', 'sSlotInfo', 'sItemInfo')) {
+            $pattern = '(?m)^\s*struct\s+' + [regex]::Escape($name) + '\b'
+            if (-not [regex]::IsMatch($typesText, $pattern)) {
+              throw "Required inventory structure '$name' was not added to types.h."
+            }
+          }
+
+          [System.IO.File]::WriteAllText($typesPath, $typesText, [System.Text.UTF8Encoding]::new($false))
+          if ($missingDefinitions.Count -gt 0) {
+            Write-Host ('Added missing inventory structures: ' + (($missingDefinitions | ForEach-Object { ($_ -split '\s+')[1] }) -join ', '))
+          }
+          else {
+            Write-Host 'All project inventory structures already exist in types.h.'
+          }
+
       - name: Replace outdated SDK native declarations with alloc8or database header
         shell: pwsh
         run: |
