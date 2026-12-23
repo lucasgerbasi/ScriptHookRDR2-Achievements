@@ -238,6 +238,11 @@ void MonitorAchievements(bool showNotification = true) {
 void ScriptMain() {
     EnsureDirectoryExists(achievementDir);
 
+    // Create an empty achievements.json on startup if it does not exist.
+    if (!std::filesystem::exists(achievementFileName)) {
+        SaveAchievements(json::object());
+    }
+
     using Clock = std::chrono::steady_clock;
     constexpr auto checkInterval = std::chrono::minutes(1);
     auto nextCheck = Clock::now(); // Run the first automatic check immediately.
