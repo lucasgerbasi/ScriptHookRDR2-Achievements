@@ -193,7 +193,7 @@ void WriteAchievementToFile(const std::string& achievementName) {
 }
 
 // Monitor achievements
-void MonitorAchievements() {
+void MonitorAchievements(bool showNotification = true) {
     LogToFile("Entered MonitorAchievements.");
     int achievementsPassedCounter = 0; // Counter for newly passed achievements
 
@@ -225,7 +225,7 @@ void MonitorAchievements() {
             }
         }
         // Display the total number of achievements passed
-        if (achievementsPassedCounter > 0) {
+        if (showNotification && achievementsPassedCounter > 0) {
             DisplayObjective((std::to_string(achievementsPassedCounter) + " Achievements Passed!").c_str());
         }
     }
@@ -236,19 +236,26 @@ void MonitorAchievements() {
 
 // Main script loop
 void ScriptMain() {
-    EnsureDirectoryExists(achievementDir); // Ensure the directory exists
+    EnsureDirectoryExists(achievementDir);
 
     using Clock = std::chrono::steady_clock;
-    auto nextCheck = Clock::now(); // Run the first check immediately.
+    constexpr auto checkInterval = std::chrono::minutes(1);
+    auto nextCheck = Clock::now(); // Run the first automatic check immediately.
 
     while (true) {
-        if (Clock::now() >= nextCheck) {
-            // Schedule the next check one minute from this scan's start.
-            nextCheck = Clock::now() + std::chrono::minutes(1);
-            LogToFile("Automatic achievement check started.");
+        // F5 remains a manual check and keeps its on-screen notifications.
+        if (IsKeyJustUp(VK_F5)) {
             DisplayObjective("Checking Achievements...");
-            MonitorAchievements();
+            MonitorAchievements(true);
+            nextCheck = Clock::now() + checkInterval;
         }
-        scriptWait(50); // Reduce wait time for better responsiveness
+
+        // Automatic checks run silently: no on-screen progress or unlock summary.
+        if (Clock::now() >= nextCheck) {
+            nextCheck = Clock::now() + checkInterval;
+            MonitorAchievements(false);
+        }
+
+        scriptWait(50);
     }
 }
